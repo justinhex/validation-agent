@@ -27,8 +27,9 @@ The agent's capabilities are packaged as agent skills in `skills/` — one skill
 - [x] Model layer — LangChain ChatOpenAI factory (`src/validation_agent/model.py`): `create_chat_model` builds a configured ChatOpenAI per agent (base URL, model, key, temperature, max_tokens, num_ctx, timeout); points at the local Ollama endpoint or any OpenAI-compatible API
 - [x] Config layer — loads settings from `.env` (`src/validation_agent/config.py`): `Settings` holds a `models` dict keyed by lowercase role name, so each LLM role gets its own endpoint (`<ROLE>_BASE_URL` / `<ROLE>_MODEL` / `<ROLE>_API_KEY`); roles are discovered by scanning for `*_BASE_URL`, so adding a role is three lines in `.env` with no code change; shared parameters (temperature, max_tokens, num_ctx, timeout) are read once and shared by all roles; missing required values raise `ValueError`; reads are isolated per call (`dotenv_values`), so tests never pollute each other
 - [x] Multi-agent state — shared graph state (`src/validation_agent/state.py`): `AgentState` (TypedDict) with pack_root, requirements, plan, generated_files, review, review_attempts, human_decision, manifest, extra_context, current_step
+- [x] Supervisor routing — code-based routing (`src/validation_agent/routing.py`): `decide_next` returns a LangGraph `Command`; row 1 done (no plan → planner); rows 2–15 to follow, one row at a time
 - [x] Prompt engineer — builds the prompt for each task from the pack, compresses it, checks it against the context window, and picks which LLM runs it (`src/validation_agent/prompt_engineering.py`)
-- [x] Platform tests — pytest suite for the agent itself (`test_agent/`): input-loader + model + PromptEngineering + requirements_parser + config, 24 tests passing; runs in CI via the `test-agent` job
+- [x] Platform tests — pytest suite for the agent itself (`test_agent/`): input-loader + model + PromptEngineering + requirements_parser + config + routing, 25 tests passing; runs in CI via the `test-agent` job
 - [x] CI (GitHub Actions) — builds the C++ DUT, compile-checks the Python code, and runs the platform tests (`test_agent/`) on every PR and push to main; `build-dut`, `check-python`, and `test-agent` are required status checks
 - [x] Demo DUT core — simulated window controller in C++ (ECU, DoorControlModule, BodyControlModule, WindowMotor, HallSensor, CurrentSensor, WindowSwitch, DoorHandle, CanBus; anti-pinch implemented in the DCM; `window_api` C layer exposes the DUT to the Python bench)
 - [ ] Multi-agent graph — LangGraph StateGraph (Supervisor → Planner → Generator → Reviewer) + driver; LangChain + LangGraph used as one stack
@@ -51,7 +52,7 @@ pip install -r requirements.txt
 pytest test_agent/ -v
 ```
 
-24 tests: input-loader (8) + model (3) + PromptEngineering (4) + requirements_parser (3) + config (6). The same suite runs in CI via the `test-agent` job.
+25 tests: input-loader (8) + model (3) + PromptEngineering (4) + requirements_parser (3) + config (6) + routing (1). The same suite runs in CI via the `test-agent` job.
 
 ### Parse a requirements document
 
@@ -117,7 +118,8 @@ src/validation_agent/
   config.py                      # load settings from .env: Settings + AgentModelConfig, per-role LLM endpoints discovered from *_BASE_URL
   prompt_engineering.py          # build, compress, and size-check prompts; pick the LLM per task (PromptEngineering class)
   state.py                       # AgentState (TypedDict): shared multi-agent state (pack_root, requirements, plan, generated_files, review, review_attempts, human_decision, manifest, extra_context, current_step)
-test_agent/                      # platform tests (pytest): input-loader + model + PromptEngineering + requirements_parser + config, 24 tests
+  routing.py                     # supervisor routing: decide_next returns a LangGraph Command per the routing table (§1.3)
+test_agent/                      # platform tests (pytest): input-loader + model + PromptEngineering + requirements_parser + config + routing, 25 tests
 tests/                           # (coming) pytest-bdd feature files + step definitions
 ```
 
