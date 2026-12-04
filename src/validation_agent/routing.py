@@ -10,3 +10,12 @@ def decide_next(
         return Command(
             goto="planner", update={"current_step": "plan"}
             ) 
+
+    for task in state["plan"]["steps"]:
+        if task["output"] not in state["generated_files"]:
+            return Command(
+                goto="generator",
+                update={
+                    "current_step": task["step"]
+                }
+            )
