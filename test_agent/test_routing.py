@@ -6,6 +6,8 @@ sys.path.insert(
     str(Path(__file__).resolve().parent.parent / "src")
 )
 
+from langgraph.graph import END
+
 from validation_agent.state import AgentState
 from validation_agent.routing import decide_next
 
@@ -67,7 +69,13 @@ def test_decide_next_plan_to_generator():
     assert command.goto == "generator"
     assert command.update == {"current_step": "generate_features"}
 
-def _all_generated_state(review, review_attempts=None, extra_context=None):
+def _all_generated_state(
+    review,
+    review_attempts=None,
+    extra_context=None,
+    current_step="generate_automation",
+    human_decision=None,
+):
     return AgentState(
         pack_root="test_root",
         requirements=[],
@@ -95,10 +103,10 @@ def _all_generated_state(review, review_attempts=None, extra_context=None):
         ],
         review=review,
         review_attempts=review_attempts or {},
-        human_decision=None,
+        human_decision=human_decision,
         manifest=None,
         extra_context=extra_context,
-        current_step="generate_automation"
+        current_step=current_step
     )
 
 def test_decide_next_latest_file_not_reviewed_to_reviewer():
@@ -177,7 +185,9 @@ def test_decide_next_review_fail_at_limit_escalates():
     assert command.update == {"current_step": "escalate"}
 
 def test_decide_next_review_pass_skips_retry_and_escalation():
-    # A passing review must not trigger retry or escalation.
+    # A passing review must not trigger retry (row 4) or escalation
+    # (row 5); with the step complete it goes to the human checkpoint
+    # (row 6) instead.
     command = decide_next(
         state=_all_generated_state(
             review={
@@ -190,7 +200,106 @@ def test_decide_next_review_pass_skips_retry_and_escalation():
         ),
         skip_checkpoints=False
     )
-    assert command is None or command.goto not in (
-        "generator",
-        "human_checkpoint",
+    assert command.goto == "human_checkpoint"
+
+
+_PASS_REVIEW = {
+    "verdict": "pass",
+    "feedback": "",
+    "target": "output/automation/test_pw001.py",
+    "checks": ["PW-001"],
+}
+
+def test_decide_next_step_complete_to_human_checkpoint():
+    command = decide_next(
+        state=_all_generated_state(review=_PASS_REVIEW),
+        skip_checkpoints=False
     )
+    assert command.goto == "human_checkpoint"
+
+def test_decide_next_skip_checkpoint_advances_to_next_step():
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            current_step="generate_features",
+        ),
+        skip_checkpoints=True
+    )
+    assert command.goto == "planner"
+    assert command.update == {"current_step": "generate_automation"}
+
+def test_decide_next_skip_checkpoint_all_done_ends():
+    command = decide_next(
+        state=_all_generated_state(review=_PASS_REVIEW),
+        skip_checkpoints=True
+    )
+    assert command.goto == END
+    assert command.update == {"current_step": "done"}
+
+def test_decide_next_approve_with_next_step_to_planner():
+    # human_decision set means the checkpoint already happened:
+    # row 6 must not send it back to human_checkpoint.
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            current_step="generate_features",
+            human_decision="approve",
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == "planner"
+    assert command.update == {
+        "current_step": "generate_automation",
+        "human_decision": None,
+    }
+
+def test_decide_next_approve_all_done_ends():
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            human_decision="approve",
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == END
+    assert command.update == {
+        "current_step": "done",
+        "human_decision": None,
+    }
+
+def test_decide_next_redo_to_generator():
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            human_decision="redo",
+            extra_context={"redo_direction": "tighten stall check"},
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == "generator"
+    assert command.update == {"human_decision": None}
+
+def test_decide_next_stop_ends():
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            human_decision="stop",
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == END
+    assert command.update == {
+        "current_step": "stopped",
+        "human_decision": None,
+    }
+
+def test_decide_next_no_row_matched_fails():
+    command = decide_next(
+        state=_all_generated_state(
+            review=_PASS_REVIEW,
+            current_step="escalate",
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == END
+    assert command.update == {"current_step": "failed"}

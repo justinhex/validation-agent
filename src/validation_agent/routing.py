@@ -1,5 +1,46 @@
+import logging
+
+from langgraph.graph import END
 from langgraph.types import Command
 from validation_agent.state import AgentState
+
+logger = logging.getLogger(__name__)
+
+
+def _plan_steps(state: AgentState) -> list[str]:
+    """Distinct plan steps in order of first appearance."""
+    steps: list[str] = []
+    for task in state["plan"]["steps"]:
+        if task["step"] not in steps:
+            steps.append(task["step"])
+    return steps
+
+
+def _next_step(state: AgentState) -> str | None:
+    steps = _plan_steps(state)
+    if state["current_step"] not in steps:
+        return None
+    index = steps.index(state["current_step"])
+    return steps[index + 1] if index + 1 < len(steps) else None
+
+
+def _step_complete(state: AgentState) -> bool:
+    """Current step done: all its outputs generated and review passed.
+
+    Row 3 already guarantees a non-None review targets the latest
+    generated file, so no target check is needed here.
+    """
+    outputs = [
+        task["output"]
+        for task in state["plan"]["steps"]
+        if task["step"] == state["current_step"]
+    ]
+    return (
+        bool(outputs)
+        and all(output in state["generated_files"] for output in outputs)
+        and state["review"] is not None
+        and state["review"]["verdict"] == "pass"
+    )
 
 
 def decide_next(
@@ -60,3 +101,53 @@ def decide_next(
             goto="human_checkpoint",
             update={"current_step": "escalate"},
         )
+
+    # Row 6: step complete and review passed. A set human_decision means
+    # the checkpoint already happened, so rows 7-10 handle it instead.
+    if state["human_decision"] is None and _step_complete(state):
+        if not skip_checkpoints:
+            return Command(goto="human_checkpoint")
+        next_step = _next_step(state)
+        if next_step is not None:
+            return Command(
+                goto="planner",
+                update={"current_step": next_step},
+            )
+        return Command(goto=END, update={"current_step": "done"})
+
+    if state["human_decision"] == "approve":
+        next_step = _next_step(state)
+        if next_step is not None:
+            return Command(
+                goto="planner",
+                update={
+                    "current_step": next_step,
+                    "human_decision": None,
+                },
+            )
+        return Command(
+            goto=END,
+            update={"current_step": "done", "human_decision": None},
+        )
+
+    if state["human_decision"] == "redo":
+        # Direction travels in extra_context["redo_direction"];
+        # the generator clears it after use.
+        return Command(
+            goto="generator",
+            update={"human_decision": None},
+        )
+
+    if state["human_decision"] == "stop":
+        return Command(
+            goto=END,
+            update={"current_step": "stopped", "human_decision": None},
+        )
+
+    # Rows 11-14 are Phase 2 (executor/triage state fields do not exist
+    # yet). Anything reaching here is a routing bug.
+    logger.error(
+        "decide_next: no routing row matched (current_step=%s)",
+        state["current_step"],
+    )
+    return Command(goto=END, update={"current_step": "failed"})
