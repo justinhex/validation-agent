@@ -19,3 +19,9 @@ def decide_next(
                     "current_step": task["step"]
                 }
             )
+
+    if state["generated_files"] and (
+        state["review"] is None
+        or state["review"]["target"] != state["generated_files"][-1]
+    ):
+        return Command(goto="reviewer")
