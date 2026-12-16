@@ -67,7 +67,7 @@ def test_decide_next_plan_to_generator():
     assert command.goto == "generator"
     assert command.update == {"current_step": "generate_features"}
 
-def _all_generated_state(review):
+def _all_generated_state(review, review_attempts=None, extra_context=None):
     return AgentState(
         pack_root="test_root",
         requirements=[],
@@ -94,10 +94,10 @@ def _all_generated_state(review):
             "output/automation/test_pw001.py",
         ],
         review=review,
-        review_attempts={},
+        review_attempts=review_attempts or {},
         human_decision=None,
         manifest=None,
-        extra_context=None,
+        extra_context=extra_context,
         current_step="generate_automation"
     )
 
@@ -134,3 +134,63 @@ def test_decide_next_latest_file_reviewed_skips_reviewer():
         skip_checkpoints=False
     )
     assert command is None or command.goto != "reviewer"
+
+def test_decide_next_review_fail_retries_generator():
+    # Fail below the attempt limit: back to generator, review consumed,
+    # retry target and feedback handed over in extra_context.
+    command = decide_next(
+        state=_all_generated_state(
+            review={
+                "verdict": "fail",
+                "feedback": "missing stall check",
+                "target": "output/automation/test_pw001.py",
+                "checks": ["PW-001"],
+            },
+            review_attempts={"output/automation/test_pw001.py": 1},
+            extra_context={"rag": "kept"},
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == "generator"
+    assert command.update["review"] is None
+    assert command.update["extra_context"] == {
+        "rag": "kept",
+        "retry_target": "output/automation/test_pw001.py",
+        "retry_feedback": "missing stall check",
+    }
+
+def test_decide_next_review_fail_at_limit_escalates():
+    # Fail at the attempt limit: escalate to the human checkpoint.
+    command = decide_next(
+        state=_all_generated_state(
+            review={
+                "verdict": "fail",
+                "feedback": "still missing stall check",
+                "target": "output/automation/test_pw001.py",
+                "checks": ["PW-001"],
+            },
+            review_attempts={"output/automation/test_pw001.py": 3},
+        ),
+        skip_checkpoints=False
+    )
+    assert command.goto == "human_checkpoint"
+    assert command.update == {"current_step": "escalate"}
+
+def test_decide_next_review_pass_skips_retry_and_escalation():
+    # A passing review must not trigger retry or escalation.
+    command = decide_next(
+        state=_all_generated_state(
+            review={
+                "verdict": "pass",
+                "feedback": "",
+                "target": "output/automation/test_pw001.py",
+                "checks": ["PW-001"],
+            },
+            review_attempts={"output/automation/test_pw001.py": 1},
+        ),
+        skip_checkpoints=False
+    )
+    assert command is None or command.goto not in (
+        "generator",
+        "human_checkpoint",
+    )
