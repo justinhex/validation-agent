@@ -12,7 +12,7 @@ another node, reads .env, or mutates state in place.
 import json
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -95,8 +95,20 @@ def _strip_fences(text: str) -> str:
 def _check_relative_path(path: object, what: str) -> str:
     if not isinstance(path, str) or not path:
         raise PlanValidationError(f"{what} must be a non-empty string")
-    parts = Path(path).parts
-    if Path(path).is_absolute() or ".." in parts:
+    # Check both path flavours on every platform: on Windows,
+    # Path("/abs/bench.py").is_absolute() is False (rooted but no
+    # drive), so a POSIX-absolute output would slip through and
+    # escape the pack. Drive-relative "C:bench.py" is rejected too.
+    posix = PurePosixPath(path)
+    windows = PureWindowsPath(path)
+    if (
+        posix.is_absolute()
+        or windows.is_absolute()
+        or path[0] in "/\\"
+        or windows.drive
+        or ".." in posix.parts
+        or ".." in windows.parts
+    ):
         raise PlanValidationError(
             f"{what} must be a relative path inside the pack: {path!r}"
         )
