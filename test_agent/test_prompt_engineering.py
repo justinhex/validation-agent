@@ -11,7 +11,7 @@ sys.path.insert(
     str(Path(__file__).resolve().parent.parent/"src")
 )
 
-from validation_agent.prompt_engineering import PromptEngineering
+from validation_agent.prompt_engineering import Prompt, PromptEngineering
 
 # Purpose: test PromptEngineering.prepare() in
 # src/validation_agent/prompt_engineering.py — the prompt build /
@@ -55,7 +55,11 @@ def test_bench_prompt(fake_inputs):
     pe = PromptEngineering("bench_prompt")
     prompt, llm = pe.prepare(fake_inputs, 8192)
     assert llm == "validation"
-    assert prompt.count("## ") == 3 # 3 keys for bench_prompt
+    # §12 step 4: prepare returns Prompt(system, human); the skill
+    # text is the system prompt, header + requirements are human.
+    assert isinstance(prompt, Prompt)
+    assert prompt.system == "fake skill content"
+    assert prompt.human.count("## ") == 2
 
 # Oversize path, real check: max_tokens=1 forces check_size to fail,
 # prepare switches to compress_prompt and returns the planner LLM.
@@ -63,8 +67,10 @@ def test_prompt_oversize_real_check(fake_inputs):
     pe = PromptEngineering("bench_prompt")
     prompt, llm = pe.prepare(fake_inputs, 1)
     assert llm == "planner"
-    assert prompt.count("## ") == 5   # count("## ") is 5, not 2 — the embedded original prompt itself
-    assert pe.current_task_ == "compress_prompt"    # contains 3 "## " markers.
+    assert isinstance(prompt, Prompt)
+    # compress_prompt wraps the original human text, markers and all.
+    assert prompt.human.count("## ") == 3
+    assert pe.current_task_ == "compress_prompt"
 
 # Oversize path, mocked check: force check_size to fail so prepare's
 # branching is tested in isolation, independent of the real len//4
@@ -74,8 +80,10 @@ def test_prompt_overize_mock_check_fail(fake_inputs):
     with patch.object(pe, "check_size", return_value=False) as mock_check:
         prompt, llm = pe.prepare(fake_inputs, 8192)
     assert llm == "planner"
-    assert prompt.count("## ") == 5   # count("## ") is 5, not 2 — the embedded original prompt itself
-    assert pe.current_task_ == "compress_prompt"    # contains 3 "## " markers.
+    assert isinstance(prompt, Prompt)
+    # compress_prompt wraps the original human text, markers and all.
+    assert prompt.human.count("## ") == 3
+    assert pe.current_task_ == "compress_prompt"
     mock_check.assert_called_once()
 
 # Normal path, mocked check: force check_size to pass, verify prepare
@@ -85,7 +93,7 @@ def test_prompt_oversize_mock_check_pass(fake_inputs):
     with patch.object(pe, "check_size", return_value=True) as mock_check:
         prompt, llm = pe.prepare(fake_inputs, 8192)
         assert llm == "validation"
-        assert prompt.count("## ") == 3
+        assert prompt.human.count("## ") == 2
         assert pe.current_task_ == "bench_prompt"
         mock_check.assert_called_once()
 

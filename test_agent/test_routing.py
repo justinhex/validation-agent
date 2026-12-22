@@ -277,7 +277,9 @@ def test_decide_next_redo_to_generator():
         skip_checkpoints=False
     )
     assert command.goto == "generator"
-    assert command.update == {"human_decision": None}
+    # Review cleared so the redone file is re-reviewed, not waved
+    # through on the old verdict.
+    assert command.update == {"human_decision": None, "review": None}
 
 def test_decide_next_stop_ends():
     command = decide_next(
@@ -303,3 +305,28 @@ def test_decide_next_no_row_matched_fails():
     )
     assert command.goto == END
     assert command.update == {"current_step": "failed"}
+
+def test_decide_next_stop_from_escalate_wins_over_row5():
+    # Regression (§12 step 6): at an escalate checkpoint the review
+    # is still fail with attempts >= cap, so row 5 matches again.
+    # The human's decision must be read first, or stop/approve/redo
+    # would re-escalate forever.
+    command = decide_next(
+        state=_all_generated_state(
+            review={
+                "verdict": "fail",
+                "feedback": "asserts nothing real",
+                "target": "output/automation/test_pw001.py",
+                "checks": [],
+            },
+            review_attempts={"output/automation/test_pw001.py": 3},
+            current_step="escalate",
+            human_decision="stop",
+        ),
+        skip_checkpoints=False,
+    )
+    assert command.goto == END
+    assert command.update == {
+        "current_step": "stopped",
+        "human_decision": None,
+    }

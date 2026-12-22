@@ -70,6 +70,42 @@ def decide_next(
     ):
         return Command(goto="reviewer")
 
+    # Rows 7-10 before rows 4-6: a set human_decision means the
+    # checkpoint already happened, so the person's word wins over
+    # the review rows — otherwise stop/approve/redo from an
+    # escalate checkpoint (fail, attempts >= cap) would match
+    # row 5 again and re-escalate forever.
+    if state["human_decision"] == "approve":
+        next_step = _next_step(state)
+        if next_step is not None:
+            return Command(
+                goto="planner",
+                update={
+                    "current_step": next_step,
+                    "human_decision": None,
+                },
+            )
+        return Command(
+            goto=END,
+            update={"current_step": "done", "human_decision": None},
+        )
+
+    if state["human_decision"] == "redo":
+        # Direction travels in extra_context["redo_direction"];
+        # the generator clears it after use. Clearing review (as
+        # row 4 does on retry) is what sends the redone file back
+        # through the reviewer instead of reusing the old verdict.
+        return Command(
+            goto="generator",
+            update={"human_decision": None, "review": None},
+        )
+
+    if state["human_decision"] == "stop":
+        return Command(
+            goto=END,
+            update={"current_step": "stopped", "human_decision": None},
+        )
+
     if (
         state["review"] is not None
         and state["review"]["verdict"] == "fail"
@@ -114,35 +150,6 @@ def decide_next(
                 update={"current_step": next_step},
             )
         return Command(goto=END, update={"current_step": "done"})
-
-    if state["human_decision"] == "approve":
-        next_step = _next_step(state)
-        if next_step is not None:
-            return Command(
-                goto="planner",
-                update={
-                    "current_step": next_step,
-                    "human_decision": None,
-                },
-            )
-        return Command(
-            goto=END,
-            update={"current_step": "done", "human_decision": None},
-        )
-
-    if state["human_decision"] == "redo":
-        # Direction travels in extra_context["redo_direction"];
-        # the generator clears it after use.
-        return Command(
-            goto="generator",
-            update={"human_decision": None},
-        )
-
-    if state["human_decision"] == "stop":
-        return Command(
-            goto=END,
-            update={"current_step": "stopped", "human_decision": None},
-        )
 
     # Rows 11-14 are Phase 2 (executor/triage state fields do not exist
     # yet). Anything reaching here is a routing bug.
