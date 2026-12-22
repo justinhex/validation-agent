@@ -4,3 +4,4 @@ __pycache__
 input/dut/build/
 .vscode/
 .docs/
+.checkpoints/
