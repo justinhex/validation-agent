@@ -29,13 +29,14 @@ The agent's capabilities are packaged as agent skills in `skills/` — one skill
 - [x] Multi-agent state — shared graph state (`src/validation_agent/state.py`): `AgentState` (TypedDict) with pack_root, requirements, plan, generated_files, review, review_attempts, human_decision, manifest, extra_context, current_step
 - [x] Supervisor routing — code-based routing (`src/validation_agent/routing.py`): `decide_next` returns a LangGraph `Command` per the routing table; Phase 1 rows 1–10 plus the row 15 fallback are done (rows 11–14 are Phase 2 executor/triage)
 - [x] Prompt engineer — builds the prompt for each task from the pack, compresses it, checks it against the context window, and picks which LLM runs it (`src/validation_agent/prompt_engineering.py`)
-- [x] Platform tests — pytest suite for the agent itself (`test_agent/`): input-loader + model + PromptEngineering + requirements_parser + config + routing + graph + nodes + driver, 78 tests passing; runs in CI via the `test-agent` job
+- [x] Platform tests — pytest suite for the agent itself (`test_agent/`): input-loader + model + PromptEngineering + requirements_parser + config + routing + graph + nodes + driver + manifest + reports, 93 tests passing; runs in CI via the `test-agent` job
 - [x] CI (GitHub Actions) — builds the C++ DUT, compile-checks the Python code, and runs the platform tests (`test_agent/`) on every PR and push to main; `build-dut`, `check-python`, and `test-agent` are required status checks
 - [x] Demo DUT core — simulated window controller in C++ (ECU, DoorControlModule, BodyControlModule, WindowMotor, HallSensor, CurrentSensor, WindowSwitch, DoorHandle, CanBus; anti-pinch implemented in the DCM; `window_api` C layer exposes the DUT to the Python bench)
 - [x] Minimal graph — LangGraph `StateGraph` topology (`src/validation_agent/graph.py` + supervisor node in `nodes.py`): supervisor is the only router (via `Command`), workers return to it on static edges
 - [x] Planner + generator nodes — planner reads the pack and returns a shape-validated plan; generator runs one task per prompt (one requirement, skill as system prompt), writes the file atomically with the generated-file header, and consumes retry feedback (`src/validation_agent/nodes.py`, `skills.py`, `errors.py`)
 - [x] Reviewer node — judges the latest generated file against its requirement(s) with a fixed checklist (real condition constructed, exact numbers asserted, real effect checked), writes the `review` verdict and counts failed attempts per file so the retry loop escalates to a human after 3 fails instead of looping forever; malformed reviewer output raises instead of fake-passing (`src/validation_agent/nodes.py`, checklist in `prompt_engineering.py`)
 - [x] Human checkpoint + driver — `human_checkpoint` stops the graph with an interrupt payload (step, summary, generated files, review) and resumes on approve / redo (with direction) / stop; `driver.py` runs the invoke/resume loop on a SQLite checkpointer, so a stopped run resumes by run id in a new process (`src/validation_agent/driver.py`, `nodes.py`)
+- [x] Step reports + manifest sync — driver writes a fixed six-section report per checkpoint and at the end of a run (`output/reports/NN-<step>.md`, path carried in the checkpoint payload) and keeps `output/manifest.json` as the record of what output/ contains: generated files recorded with hash, step and requirement IDs, checkpoint decisions recorded, and a sync preflight that refuses to start when a durable file (features / automation / ci) was hand-edited, added or deleted until a person resolves each one (adopt / revert from snapshot / delete / accept deletion) (`src/validation_agent/reports.py`, `manifest.py`, `driver.py`)
 - [ ] Test generator — LLM writes pytest-bdd `.feature` files from requirements
 - [ ] Test automation scripts — generate executable pytest-bdd step definitions from the `.feature` files
 - [x] Bench API (C layer) — `window_api` exposes the DUT to the bench (`window_create` / `window_destroy` + press, release, tick, position, current, vent, power cycle)
@@ -55,7 +56,7 @@ pip install -r requirements.txt
 pytest test_agent/ -v
 ```
 
-78 tests: input-loader (8) + model (3) + PromptEngineering (4) + requirements_parser (3) + config (6) + routing (16) + graph (8) + nodes (21) + driver (9). The same suite runs in CI via the `test-agent` job.
+93 tests: input-loader (8) + model (3) + PromptEngineering (4) + requirements_parser (3) + config (6) + routing (16) + graph (8) + nodes (21) + driver (12) + manifest (9) + reports (3). The same suite runs in CI via the `test-agent` job.
 
 ### Parse a requirements document
 
@@ -124,8 +125,10 @@ src/validation_agent/
   routing.py                     # supervisor routing: decide_next returns a LangGraph Command per the routing table
   nodes.py                       # node factories + GraphDeps (dependency injection); supervisor, planner, generator, reviewer, human_checkpoint done
   graph.py                       # build_graph: StateGraph topology only, supervisor routes via Command
-  driver.py                      # run orchestration: deps from settings, SqliteSaver checkpointer, invoke/resume loop
-test_agent/                      # platform tests (pytest): input-loader + model + PromptEngineering + requirements_parser + config + routing + graph + nodes + driver, 78 tests
+  driver.py                      # run orchestration: deps from settings, SqliteSaver checkpointer, stream/resume loop, sync preflight, reports + manifest
+  manifest.py                    # output/manifest.json: hash baseline, sync four states (ok/modified/added/deleted), adopt/revert
+  reports.py                     # fixed six-section step reports to output/reports/
+test_agent/                      # platform tests (pytest): input-loader + model + PromptEngineering + requirements_parser + config + routing + graph + nodes + driver + manifest + reports, 93 tests
 tests/                           # (coming) pytest-bdd feature files + step definitions
 ```
 
