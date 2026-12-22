@@ -166,3 +166,60 @@ def test_sqlite_resume_from_fresh_graph_instance(tmp_path):
         decide=lambda payload: {"decision": "approve"},
     )
     assert result["current_step"] == "done"
+
+
+# --- step 7: reports + manifest wired into the driver -------------
+
+from validation_agent.driver import DriverError, preflight_sync, status
+from validation_agent.manifest import load_manifest, record_generated
+
+
+def test_preflight_refuses_drift_without_resolver(tmp_path):
+    _pack(tmp_path)
+    record_generated(tmp_path, [TARGET], _completed_state(tmp_path)["plan"])
+    (tmp_path / TARGET).write_text("hand edited\n", encoding="utf-8")
+    assert status(tmp_path)["modified"] == [TARGET]
+    with pytest.raises(DriverError, match="drifted"):
+        preflight_sync(tmp_path)
+    # The person's explicit adopt resolves it; nothing was overwritten.
+    resolved = preflight_sync(
+        tmp_path, lambda path, kind: "adopt"
+    )
+    assert resolved["modified"] == []
+    assert (tmp_path / TARGET).read_text(encoding="utf-8") == "hand edited\n"
+    entry = load_manifest(tmp_path)["files"][TARGET]
+    assert entry["source"] == "hand-modified"
+
+
+def test_preflight_rejects_wrong_action_for_kind(tmp_path):
+    _pack(tmp_path)
+    record_generated(tmp_path, [TARGET], _completed_state(tmp_path)["plan"])
+    (tmp_path / TARGET).write_text("hand edited\n", encoding="utf-8")
+    with pytest.raises(DriverError, match="invalid drift resolution"):
+        preflight_sync(tmp_path, lambda path, kind: "delete")
+
+
+def test_checkpoint_writes_report_and_records_decision(tmp_path):
+    _pack(tmp_path)
+    record_generated(tmp_path, [TARGET], _completed_state(tmp_path)["plan"])
+    graph = build_graph(GraphDeps(), checkpointer=InMemorySaver())
+    seen = []
+
+    def decide(payload):
+        seen.append(payload)
+        return {"decision": "approve"}
+
+    result = run_graph(
+        graph, _completed_state(tmp_path),
+        run_id="driver-step7", decide=decide, pack_root=tmp_path,
+    )
+    assert result["current_step"] == "done"
+    report_path = seen[0]["report_path"]
+    assert report_path == "output/reports/01-generate-automation.md"
+    report = (tmp_path / report_path).read_text(encoding="utf-8")
+    assert "- Open questions:" in report
+    manifest = load_manifest(tmp_path)
+    assert manifest["decisions"][0]["decision"] == "approve"
+    assert manifest["files"][TARGET]["source"] == "generated"
+    # Final report follows the checkpoint report.
+    assert (tmp_path / "output/reports/02-done.md").exists()

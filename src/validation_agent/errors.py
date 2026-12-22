@@ -33,3 +33,11 @@ class HumanDecisionError(ValidationAgentError):
     Never repaired with a default: guessing "approve" would wave a
     step through that no human actually approved.
     """
+
+
+class ManifestError(ValidationAgentError):
+    """The output manifest is corrupt, or a manifest operation was
+    asked to do something it cannot honestly do (adopt a missing
+    file, revert without a snapshot, record a non-durable path).
+    Never repaired with a guessed baseline: a wrong baseline is how
+    hand edits get silently overwritten."""
