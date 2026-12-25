@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "validation-agent"
+version = "0.1.0"
+description = "AI agent that does a test engineer's job — requirements in, tested product out"
+readme = "README.md"
+requires-python = ">=3.10"
+# Runtime dependencies mirror requirements.txt (which pins exact
+# versions for CI); pytest is a runtime dependency because the
+# executor runs the generated suite with `python -m pytest`.
+dependencies = [
+    "langgraph",
+    "langchain-core",
+    "langchain-openai",
+    "langgraph-checkpoint-sqlite",
+    "python-dotenv",
+    "pytest",
+]
+
+[project.scripts]
+validation-agent = "validation_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

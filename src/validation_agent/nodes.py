@@ -1,8 +1,9 @@
 """Graph nodes and their injected dependencies (design doc §2).
 
 Step 3 landed the supervisor, step 4 (§12) the planner and
-generator, step 5 the reviewer, step 6 the human checkpoint.
-Every Phase 1 worker is built; no placeholder remains.
+generator, step 5 the reviewer, step 6 the human checkpoint,
+step 9 the executor and triage (Phase 2, Flow B). No placeholder
+remains.
 
 Node contract (§2.1): read state, do the work, return a partial
 update dict with only the fields that node owns. No node calls
@@ -22,13 +23,18 @@ from validation_agent.errors import (
     HumanDecisionError,
     PlanValidationError,
     ReviewParseError,
+    TriageParseError,
 )
 from validation_agent.prompt_engineering import (
     Prompt,
     build_generator_prompt,
     build_planner_prompt,
     build_reviewer_prompt,
+    build_triage_prompt,
 )
+from validation_agent.runner import run_pytest
+from validation_agent.mcp_manager import MCPManager
+from validation_agent.retrieval import Retriever
 from validation_agent.routing import decide_next
 from validation_agent.skills import load_skill_text
 from validation_agent.state import AgentState
@@ -43,16 +49,26 @@ class GraphDeps:
 
     Each agent gets its own LLM instance; tests inject fakes through
     the same fields, so production code has no fake branch (§4.4).
-    The triage instance, MCP manager and retriever join as their
-    steps land (§12 steps 6-8).
+    ``mcp_manager`` / ``retriever`` are None when the run does not
+    use them (§2.2, step 8) — an explicit "not used", and nodes
+    skip that logic; defaults keep pre-step-8 constructions valid.
     """
 
     planner_llm: BaseChatModel | None = None
     generator_llm: BaseChatModel | None = None
     reviewer_llm: BaseChatModel | None = None
+    triage_llm: BaseChatModel | None = None
     skills_dir: Path = field(default_factory=lambda: Path("skills"))
+    mcp_manager: MCPManager | None = None
+    retriever: Retriever | None = None
     skip_checkpoints: bool = False  # --yes mode
     max_review_attempts: int = 3
+    max_triage_attempts: int = 3
+    # Executor (step 9): the runner callable is injected so tests
+    # can fake a suite result without spawning pytest; None means
+    # the real runner.run_pytest with pytest_timeout_s.
+    test_runner: object | None = None
+    pytest_timeout_s: int = 600
 
 
 def _invoke(
@@ -160,9 +176,36 @@ def make_supervisor_node(deps: GraphDeps):
             state,
             skip_checkpoints=deps.skip_checkpoints,
             max_review_attempts=deps.max_review_attempts,
+            max_triage_attempts=deps.max_triage_attempts,
         )
 
     return supervisor_node
+
+
+def _retrieve_for_planner(
+    deps: GraphDeps, main_instruction: str, state: AgentState
+) -> list[dict]:
+    """RAG before planning (§5.3); optional, never a gate.
+
+    No retriever, no matches, or a retriever failure all return []
+    and the planner proceeds exactly as before step 8. The query is
+    the pack's own words — main instruction plus requirement text.
+    """
+    if deps.retriever is None:
+        return []
+    query = "\n".join(
+        [main_instruction]
+        + [str(req.get("description", "")) for req in state["requirements"]]
+    )
+    try:
+        docs = deps.retriever.retrieve(query, top_k=5)
+    except Exception:
+        # Optional capability (§5.3): a broken retriever must not
+        # kill planning. The empty result is the honest signal.
+        return []
+    return [
+        {"content": doc.content, "source": doc.source} for doc in docs
+    ]
 
 
 def make_planner_node(deps: GraphDeps):
@@ -179,7 +222,10 @@ def make_planner_node(deps: GraphDeps):
             if candidate.is_file():
                 main_instruction = candidate.read_text(encoding="utf-8")
                 break
-        prompt = build_planner_prompt(main_instruction, state["requirements"])
+        rag = _retrieve_for_planner(deps, main_instruction, state)
+        prompt = build_planner_prompt(
+            main_instruction, state["requirements"], rag=rag
+        )
         raw = _invoke(deps.planner_llm, "planner", prompt)
         try:
             plan = json.loads(_strip_fences(raw))
@@ -187,15 +233,63 @@ def make_planner_node(deps: GraphDeps):
             raise PlanValidationError(
                 f"planner did not return JSON: {exc}"
             ) from exc
-        return {"plan": validate_plan(plan)}
+        update: dict = {"plan": validate_plan(plan)}
+        if rag:
+            # §5.3: retrieval results ride in extra_context so the
+            # generator prompt can cite them; JSON-serializable
+            # {content, source} dicts only (§3.5). No hits -> the
+            # field is untouched and planning is as before RAG.
+            update["extra_context"] = {
+                **(state["extra_context"] or {}),
+                "rag": rag,
+            }
+        return update
 
     return planner_node
+
+
+def _synthetic_task(state: AgentState, target: str) -> dict:
+    """A one-file task for Flow B regeneration when there is no
+    plan (standalone `validation-agent test`: the suite on disk is
+    the input, triage named the file to rewrite). The existing
+    file is the generator's input, so it rewrites with the old
+    version in view; bench.py goes to the bench skill, every
+    other automation file to generate-tests."""
+    pack_root = Path(state["pack_root"])
+    return {
+        "step": "generate_automation",
+        "requirement_id": None,
+        "skill": (
+            "generate-bench"
+            if Path(target).name == "bench.py"
+            else "generate-tests"
+        ),
+        "output": target,
+        "inputs": [target] if (pack_root / target).is_file() else [],
+    }
 
 
 def _pick_task(state: AgentState) -> tuple[dict, str | None]:
     """Retry target first (§3.4), else the first unfinished task —
     the same task routing row 2 pointed current_step at."""
     extra = state["extra_context"] or {}
+    if state["plan"] is None:
+        # Flow B standalone: no plan exists, only the triage /
+        # redo target. Anything else routed here is a routing bug.
+        target = extra.get("retry_target") or (
+            state["generated_files"][-1]
+            if extra.get("redo_direction")
+            and state["generated_files"]
+            else None
+        )
+        if target is None:
+            raise PlanValidationError(
+                "generator routed with no plan and no retry target"
+            )
+        feedback = extra.get("retry_feedback") or extra.get(
+            "redo_direction"
+        )
+        return _synthetic_task(state, target), feedback
     tasks = state["plan"]["steps"]
     retry_target = extra.get("retry_target")
     if retry_target:
@@ -248,7 +342,12 @@ def make_generator_node(deps: GraphDeps):
             None,
         )
         prompt = build_generator_prompt(
-            skill_text, task, input_contents, requirement, feedback
+            skill_text,
+            task,
+            input_contents,
+            requirement,
+            feedback,
+            rag=(state["extra_context"] or {}).get("rag"),
         )
         content = _strip_fences(_invoke(deps.generator_llm, "generator", prompt))
         if task["output"].endswith(".py") and not content.startswith(
@@ -342,8 +441,14 @@ def make_reviewer_node(deps: GraphDeps):
             raise PlanValidationError(
                 "reviewer routed with no generated file to review"
             )
+        # Phase 2 regeneration names its file in review_target: a
+        # triage target is not necessarily the latest generated
+        # file, and reviewing the wrong file would wave the
+        # rewritten one through unchecked.
         target = _check_relative_path(
-            state["generated_files"][-1], "review target"
+            (state["extra_context"] or {}).get("review_target")
+            or state["generated_files"][-1],
+            "review target",
         )
         pack_root = Path(state["pack_root"])
         target_path = pack_root / target
@@ -361,11 +466,14 @@ def make_reviewer_node(deps: GraphDeps):
             ),
             None,
         )
-        if task is None:
+        if task is None and state["plan"] is not None:
             raise PlanValidationError(
                 f"review target {target!r} is not in the plan"
             )
-        if task.get("requirement_id") is None:
+        # plan is None = Flow B standalone: no task metadata, so
+        # the file is reviewed against every requirement and no
+        # input files (same as a bench-style task below).
+        if task is None or task.get("requirement_id") is None:
             # Bench-style task: generated against the whole pack, so
             # it is reviewed against every requirement.
             requirements = list(state["requirements"])
@@ -386,7 +494,7 @@ def make_reviewer_node(deps: GraphDeps):
             requirements = [requirement]
 
         input_contents: dict[str, str] = {}
-        for rel in task["inputs"]:
+        for rel in (task or {}).get("inputs", []):
             path = pack_root / rel
             if not path.is_file():
                 raise PlanValidationError(
@@ -479,6 +587,12 @@ def make_human_checkpoint_node(deps: GraphDeps):
             "files": list(state["generated_files"]),
             "review": state["review"],
             "review_attempts": dict(state["review_attempts"]),
+            # Flow B (step 9): the person deciding on a dut_bug /
+            # environment / capped test_bug verdict sees the
+            # verdict and the run summary, not just the step name.
+            "test_results": state.get("test_results"),
+            "triage": state.get("triage"),
+            "triage_attempts": dict(state.get("triage_attempts") or {}),
         })
         decision = validate_human_decision(decision)
         update: dict = {"human_decision": decision["decision"]}
@@ -490,3 +604,127 @@ def make_human_checkpoint_node(deps: GraphDeps):
         return update
 
     return human_checkpoint_node
+
+
+TRIAGE_VERDICTS = ("test_bug", "dut_bug", "environment")
+
+
+def validate_triage(triage: object) -> dict:
+    """Pure shape check for the triage agent's output (§6.5).
+
+    Strict like validate_review: exactly verdict/target/feedback,
+    verdict in the enum, target a relative path, feedback
+    non-empty (it is the generator's only direction on test_bug
+    and the person's only evidence on dut_bug/environment).
+    Bad output raises TriageParseError — a guessed verdict can
+    send the generator to rewrite a test that caught a real
+    DUT bug."""
+    if not isinstance(triage, dict):
+        raise TriageParseError(f"triage must be a JSON object: {triage!r}")
+    if set(triage) != {"verdict", "target", "feedback"}:
+        raise TriageParseError(
+            "triage must have exactly verdict/target/feedback, "
+            f"got {sorted(triage)}"
+        )
+    if triage["verdict"] not in TRIAGE_VERDICTS:
+        raise TriageParseError(
+            f"triage verdict must be one of {TRIAGE_VERDICTS}: "
+            f"{triage['verdict']!r}"
+        )
+    try:
+        _check_relative_path(triage["target"], "triage target")
+    except PlanValidationError as exc:
+        raise TriageParseError(str(exc)) from exc
+    if not isinstance(triage["feedback"], str) or not triage[
+        "feedback"
+    ].strip():
+        raise TriageParseError(
+            "triage feedback must be a non-empty string"
+        )
+    return triage
+
+
+def make_executor_node(deps: GraphDeps):
+    """Flow B runner: execute the generated suite, write only
+    test_results (§2.3). Never judges the result — pass/fail
+    routing is the supervisor's (rows 11b/12), why-it-failed is
+    triage's. A failing suite is data, not an exception."""
+
+    def executor_node(state: AgentState) -> dict:
+        runner = deps.test_runner or (
+            lambda pack_root: run_pytest(
+                pack_root, timeout_s=deps.pytest_timeout_s
+            )
+        )
+        results = runner(Path(state["pack_root"]))
+        if not isinstance(results, dict) or "passed" not in results:
+            raise RuntimeError(
+                f"test runner returned no structured result: {results!r}"
+            )
+        return {"test_results": results}
+
+    return executor_node
+
+
+def make_triage_node(deps: GraphDeps):
+    """Judge a failed run (§6.5): read the results + log tail,
+    ask the triage LLM for one verdict, write the triage report
+    to output/triage/ (its owned output) and only triage /
+    triage_attempts to state. test_bug increments the per-target
+    attempt count; whether that retries or escalates is routing
+    row 13. Never modifies tests or the DUT."""
+
+    def triage_node(state: AgentState) -> dict:
+        results = state.get("test_results")
+        if not results or results.get("passed"):
+            raise TriageParseError(
+                "triage routed without a failed test_results"
+            )
+        pack_root = Path(state["pack_root"])
+        log_tail = ""
+        log_rel = results.get("log_path")
+        if log_rel:
+            log_path = pack_root / log_rel
+            if log_path.is_file():
+                log_tail = log_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )[-8000:]
+        prompt = build_triage_prompt(
+            results, log_tail, state["requirements"]
+        )
+        raw = _invoke(deps.triage_llm, "triage", prompt, TriageParseError)
+        try:
+            triage = json.loads(_strip_fences(raw))
+        except json.JSONDecodeError as exc:
+            raise TriageParseError(
+                f"triage did not return JSON: {exc}"
+            ) from exc
+        triage = validate_triage(triage)
+
+        # The report is the durable record a person reads at the
+        # checkpoint; state carries the same verdict plus its path.
+        from datetime import datetime
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        report_rel = f"output/triage/triage-{stamp}.md"
+        report_path = pack_root / report_rel
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            "# Triage Report\n"
+            f"- verdict: {triage['verdict']}\n"
+            f"- target: {triage['target']}\n"
+            f"- test run: {results.get('summary', '')} "
+            f"(log: {log_rel})\n"
+            f"- feedback: {triage['feedback']}\n",
+            encoding="utf-8",
+        )
+        triage = {**triage, "report_path": report_rel}
+
+        attempts = dict(state.get("triage_attempts") or {})
+        if triage["verdict"] == "test_bug":
+            attempts[triage["target"]] = (
+                attempts.get(triage["target"], 0) + 1
+            )
+        return {"triage": triage, "triage_attempts": attempts}
+
+    return triage_node

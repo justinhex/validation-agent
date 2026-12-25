@@ -12,8 +12,8 @@ StepName = Literal[
     "review",
     "escalate",
     "human_checkpoint",
-    "execute",  # Phase 2
-    "triage",  # Phase 2
+    "execute",  # Phase 2 (Flow B)
+    "triage",  # Phase 2 (Flow B)
     "done",
     "stopped",
     "failed",
@@ -33,3 +33,14 @@ class AgentState(TypedDict):
     manifest: dict | None
     extra_context: dict | None
     current_step: StepName
+    # Phase 2 (Flow B, step 9). test_results is the runner's
+    # structured result (passed/exit_code/counts/log_path/...),
+    # triage the triage node's verdict dict
+    # (verdict test_bug|dut_bug|environment, target, feedback),
+    # triage_attempts the per-target test_bug count that caps the
+    # test_bug -> generator loop the way review_attempts caps the
+    # review loop. Readers use .get(): checkpoints written before
+    # step 9 do not carry these fields.
+    test_results: dict | None
+    triage: dict | None
+    triage_attempts: dict[str, int]

@@ -77,11 +77,20 @@ def test_graph_topology():
         "generator",
         "reviewer",
         "human_checkpoint",
+        "executor",
+        "triage",
         END,
     }
     edges = {(edge.source, edge.target) for edge in drawable.edges}
     assert (START, "supervisor") in edges
-    for worker in ("planner", "generator", "reviewer", "human_checkpoint"):
+    for worker in (
+        "planner",
+        "generator",
+        "reviewer",
+        "human_checkpoint",
+        "executor",
+        "triage",
+    ):
         assert (worker, "supervisor") in edges
     # The supervisor has no static out-edge: its Command decides.
     # (Its declared destinations show up as conditional edges.)

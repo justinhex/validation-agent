@@ -41,3 +41,14 @@ class ManifestError(ValidationAgentError):
     file, revert without a snapshot, record a non-durable path).
     Never repaired with a guessed baseline: a wrong baseline is how
     hand edits get silently overwritten."""
+
+
+class TriageParseError(ValidationAgentError):
+    """The triage agent's output is not the verdict shape
+    (verdict test_bug|dut_bug|environment, target, feedback).
+
+    Never repaired with a default verdict: guessing "test_bug"
+    would send the generator to rewrite a test that may have
+    caught a real DUT bug, and guessing "dut_bug" would stop the
+    run on a broken test. Either guess can fake-pass the product.
+    """

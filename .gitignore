@@ -5,3 +5,5 @@ input/dut/build/
 .vscode/
 .docs/
 .checkpoints/
+build/
+*.egg-info/

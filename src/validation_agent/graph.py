@@ -13,26 +13,38 @@ from langgraph.types import RetryPolicy
 
 from validation_agent.nodes import (
     GraphDeps,
+    make_executor_node,
     make_generator_node,
     make_human_checkpoint_node,
     make_planner_node,
     make_reviewer_node,
     make_supervisor_node,
+    make_triage_node,
 )
 from validation_agent.state import AgentState
 
 # Every node the supervisor's Command can name (routing table §1.3,
-# Phase 1 rows). Declared so LangGraph knows the supervisor's possible
-# destinations even though it has no static edges.
+# Phase 1 rows 1-10 + Phase 2 rows 11-14). Declared so LangGraph
+# knows the supervisor's possible destinations even though it has
+# no static edges.
 SUPERVISOR_DESTINATIONS = (
     "planner",
     "generator",
     "reviewer",
     "human_checkpoint",
+    "executor",
+    "triage",
     END,
 )
 
-WORKERS = ("planner", "generator", "reviewer", "human_checkpoint")
+WORKERS = (
+    "planner",
+    "generator",
+    "reviewer",
+    "human_checkpoint",
+    "executor",
+    "triage",
+)
 
 
 def build_graph(deps: GraphDeps, *, checkpointer=None):
@@ -60,6 +72,15 @@ def build_graph(deps: GraphDeps, *, checkpointer=None):
         retry_policy=RetryPolicy(max_attempts=3),
     )
     builder.add_node("human_checkpoint", make_human_checkpoint_node(deps))
+    # Executor runs a subprocess with its own timeout; a retry
+    # would rerun the whole suite, so no RetryPolicy. Triage
+    # calls an LLM, so it gets one like the other LLM nodes.
+    builder.add_node("executor", make_executor_node(deps))
+    builder.add_node(
+        "triage",
+        make_triage_node(deps),
+        retry_policy=RetryPolicy(max_attempts=3),
+    )
 
     builder.add_edge(START, "supervisor")
     for worker in WORKERS:
