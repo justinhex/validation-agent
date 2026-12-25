@@ -29,6 +29,7 @@ from validation_agent.graph import build_graph
 from validation_agent.model import create_chat_model
 from validation_agent.reports import write_step_report
 from validation_agent.nodes import GraphDeps
+from validation_agent.retrieval import build_retriever
 from validation_agent.state import AgentState
 
 # Safety net against a routing bug looping forever (§1.4). A full
@@ -47,6 +48,7 @@ def build_deps(
     *,
     skills_dir: Path = Path("skills"),
     skip_checkpoints: bool = False,
+    pack_root: Path | None = None,
 ) -> GraphDeps:
     """Settings -> GraphDeps (§9.2), one LLM instance per agent.
 
@@ -54,16 +56,43 @@ def build_deps(
     but get separate instances, so swapping one role's model later
     is a .env change, not a code change. A missing role raises
     KeyError from model_config — loud, before any run starts.
+
+    With pack_root, the retriever is built over the pack (§5.3,
+    lexical for now — step 8 option A). MCP: if the pack carries
+    input/mcp.json the run asked for MCP, but no transport exists
+    yet, so that fails loud here instead of pretending to connect;
+    without mcp.json, mcp_manager is None (§9.2). When the
+    transport lands, this is where MCPManager(client,
+    call_budget=settings.mcp_call_budget) gets built.
     """
+    retriever = None
+    if pack_root is not None:
+        pack_root = Path(pack_root)
+        if (pack_root / "input" / "mcp.json").is_file():
+            raise DriverError(
+                "input/mcp.json present but no MCP transport is "
+                "built yet (step 8 option A: MCPManager interface "
+                "only, budget would be "
+                f"{settings.mcp_call_budget}); remove input/mcp.json "
+                "to run without MCP, or wait for the transport step"
+            )
+        retriever = build_retriever(pack_root, settings)
     planner = model_config(settings, "planner")
     hil = model_config(settings, "hil")
     return GraphDeps(
         planner_llm=create_chat_model(**planner.to_kwargs()),
         generator_llm=create_chat_model(**hil.to_kwargs()),
         reviewer_llm=create_chat_model(**hil.to_kwargs()),
+        # Triage shares the hil role config today, own instance
+        # like generator/reviewer; a dedicated TRIAGE_* role in
+        # .env is a config change once build_deps reads it.
+        triage_llm=create_chat_model(**hil.to_kwargs()),
         skills_dir=skills_dir,
+        mcp_manager=None,
+        retriever=retriever,
         skip_checkpoints=skip_checkpoints,
         max_review_attempts=settings.max_review_attempts,
+        pytest_timeout_s=settings.pytest_timeout_s,
     )
 
 
@@ -297,22 +326,110 @@ def run(
     invoke/resume loop. The CLI (argparse only) calls this; it is
     also what a resume command calls with initial_state=None and
     the original run_id."""
-    deps = build_deps(
-        settings,
-        skills_dir=skills_dir,
-        skip_checkpoints=skip_checkpoints,
-    )
-    graph = build_graph(
-        deps, checkpointer=open_checkpointer(settings.checkpoint_path)
-    )
     pack_root = (
         Path(initial_state["pack_root"])
         if initial_state is not None
         else None
     )
+    # On resume (initial_state=None) the pack is unknown here, so
+    # no retriever is built; planning already happened before the
+    # checkpoint, so nothing downstream needs it this leg.
+    deps = build_deps(
+        settings,
+        skills_dir=skills_dir,
+        skip_checkpoints=skip_checkpoints,
+        pack_root=pack_root,
+    )
+    graph = build_graph(
+        deps, checkpointer=open_checkpointer(settings.checkpoint_path)
+    )
     return run_graph(
         graph,
         initial_state,
+        run_id=run_id,
+        decide=decide,
+        pack_root=pack_root,
+        resolve_drift=resolve_drift,
+    )
+
+
+def initial_test_state(pack_root: Path) -> AgentState:
+    """Flow B entry state for `validation-agent test` (step 9):
+    no plan — the generated suite already on disk under
+    output/automation is the input. current_step="execute" is
+    what routing row 11 keys on; requirements are parsed from
+    input/requirements/*.md when present so triage and the
+    reviewer judge against them (absent = empty, not an error:
+    the suite can still run)."""
+    from validation_agent.helpers.requirements_parser import (
+        parse_requirements,
+    )
+
+    pack_root = Path(pack_root)
+    automation = pack_root / "output" / "automation"
+    generated = (
+        sorted(
+            f"output/automation/{path.name}"
+            for path in automation.glob("*.py")
+        )
+        if automation.is_dir()
+        else []
+    )
+    requirements = []
+    req_dir = pack_root / "input" / "requirements"
+    if req_dir.is_dir():
+        for req_file in sorted(req_dir.glob("*.md")):
+            requirements.extend(
+                {
+                    "req_id": req.req_id,
+                    "description": req.description,
+                    "path": str(req_file),
+                }
+                for req in parse_requirements(str(req_file))
+            )
+    return AgentState(
+        pack_root=str(pack_root),
+        requirements=requirements,
+        plan=None,
+        generated_files=generated,
+        review=None,
+        review_attempts={},
+        human_decision=None,
+        manifest=None,
+        extra_context=None,
+        current_step="execute",
+        test_results=None,
+        triage=None,
+        triage_attempts={},
+    )
+
+
+def run_test(
+    settings: Settings,
+    pack_root: Path,
+    *,
+    run_id: str,
+    decide: Callable[[dict], dict],
+    skills_dir: Path = Path("skills"),
+    skip_checkpoints: bool = False,
+    resolve_drift: Callable[[str, str], str] | None = None,
+) -> dict:
+    """Flow B entry: settings -> deps -> graph -> executor first.
+    The CLI's `test` subcommand calls this; decide answers human
+    checkpoints (dut_bug / environment / capped test_bug)."""
+    pack_root = Path(pack_root)
+    deps = build_deps(
+        settings,
+        skills_dir=skills_dir,
+        skip_checkpoints=skip_checkpoints,
+        pack_root=pack_root,
+    )
+    graph = build_graph(
+        deps, checkpointer=open_checkpointer(settings.checkpoint_path)
+    )
+    return run_graph(
+        graph,
+        initial_test_state(pack_root),
         run_id=run_id,
         decide=decide,
         pack_root=pack_root,

@@ -330,3 +330,206 @@ def test_decide_next_stop_from_escalate_wins_over_row5():
         "current_step": "stopped",
         "human_decision": None,
     }
+
+
+# --- Phase 2 rows 11-14 (step 9) -------------------------------------
+# One test per row, plus the environment row, the pass row, the
+# triage attempt cap, and the Flow B human-decision handling.
+# Phase 2 rows match before rows 1-10: the Flow B entry state has
+# plan=None, which row 1 would send to the planner.
+
+def _flow_b_state(**overrides):
+    state = AgentState(
+        pack_root="test_root",
+        requirements=[],
+        plan=None,
+        generated_files=["output/automation/test_pw001.py"],
+        review=None,
+        review_attempts={},
+        human_decision=None,
+        manifest=None,
+        extra_context=None,
+        current_step="execute",
+        test_results=None,
+        triage=None,
+        triage_attempts={},
+    )
+    state.update(overrides)
+    return state
+
+
+_FAILED = {
+    "passed": False,
+    "exit_code": 1,
+    "timed_out": False,
+    "counts": {"tests": 1, "failures": 1, "errors": 0, "skipped": 0},
+    "duration_s": 0.1,
+    "log_path": "output/logs/pytest-x.log",
+    "summary": "pytest exit 1: 1 failure(s), 0 error(s) in 1 test(s)",
+}
+_PASSED = {**_FAILED, "passed": True, "exit_code": 0,
+           "summary": "1 test(s) passed"}
+
+
+def test_row11_flow_b_entry_to_executor_not_planner():
+    # plan is None: row 1 would go to planner. Row 11 must win.
+    command = decide_next(state=_flow_b_state())
+    assert command.goto == "executor"
+
+
+def test_row11b_passed_suite_ends_done():
+    command = decide_next(state=_flow_b_state(test_results=_PASSED))
+    assert command.goto == END
+    assert command.update == {"current_step": "done"}
+
+
+def test_row12_failed_suite_to_triage():
+    command = decide_next(state=_flow_b_state(test_results=_FAILED))
+    assert command.goto == "triage"
+    assert command.update == {"current_step": "triage"}
+
+
+def test_row12_beats_row2_incomplete_plan():
+    # Failed results + a plan with ungenerated files: row 2 would
+    # go to generator; row 12 (triage) must match first.
+    state = _flow_b_state(
+        test_results=_FAILED,
+        plan={"steps": [{
+            "step": "generate_automation",
+            "requirement_id": "PW-001",
+            "skill": "generate-tests",
+            "output": "output/automation/test_pw002.py",
+            "inputs": [],
+        }]},
+    )
+    assert decide_next(state=state).goto == "triage"
+
+
+def _triage_state(verdict, attempts=1, **overrides):
+    return _flow_b_state(
+        current_step="triage",
+        test_results=_FAILED,
+        triage={
+            "verdict": verdict,
+            "target": "output/automation/test_pw001.py",
+            "feedback": "asserts 50mm, requirement says 25mm",
+        },
+        triage_attempts={"output/automation/test_pw001.py": attempts},
+        **overrides,
+    )
+
+
+def test_row13_test_bug_regenerates_with_feedback():
+    command = decide_next(state=_triage_state("test_bug"))
+    assert command.goto == "generator"
+    # Rewritten file goes through the reviewer before rerun.
+    assert command.update["current_step"] == "review"
+    assert command.update["test_results"] is None
+    assert command.update["triage"] is None
+    assert command.update["review"] is None
+    extra = command.update["extra_context"]
+    assert extra["retry_target"] == "output/automation/test_pw001.py"
+    assert "25mm" in extra["retry_feedback"]
+    assert extra["review_target"] == "output/automation/test_pw001.py"
+
+
+def test_row13_test_bug_at_cap_escalates():
+    command = decide_next(state=_triage_state("test_bug", attempts=3))
+    assert command.goto == "human_checkpoint"
+    # --yes has nobody to answer the interrupt: end failed.
+    command = decide_next(
+        state=_triage_state("test_bug", attempts=3),
+        skip_checkpoints=True,
+    )
+    assert command.goto == END
+    assert command.update == {"current_step": "failed"}
+
+
+def test_row14_dut_bug_to_human_checkpoint():
+    command = decide_next(state=_triage_state("dut_bug"))
+    assert command.goto == "human_checkpoint"
+    command = decide_next(
+        state=_triage_state("dut_bug"), skip_checkpoints=True
+    )
+    assert command.goto == END
+    assert command.update == {"current_step": "failed"}
+
+
+def test_row14b_environment_to_human_checkpoint():
+    command = decide_next(state=_triage_state("environment"))
+    assert command.goto == "human_checkpoint"
+
+
+def test_flow_b_approve_acknowledges_dut_bug():
+    # The checkpoint already happened; the verdict rows must not
+    # re-escalate. Approve = person takes the DUT bug.
+    command = decide_next(
+        state=_triage_state("dut_bug", human_decision="approve")
+    )
+    assert command.goto == END
+    assert command.update == {
+        "current_step": "done",
+        "human_decision": None,
+    }
+
+
+def test_flow_b_stop_and_redo_from_triage_checkpoint():
+    command = decide_next(
+        state=_triage_state("environment", human_decision="stop")
+    )
+    assert command.goto == END
+    assert command.update["current_step"] == "stopped"
+
+    command = decide_next(
+        state=_triage_state(
+            "dut_bug",
+            human_decision="redo",
+            extra_context={"redo_direction": "tighten the assert"},
+        )
+    )
+    assert command.goto == "generator"
+    assert command.update["extra_context"]["retry_feedback"] == (
+        "tighten the assert"
+    )
+
+
+def test_review_after_regeneration_gates_executor():
+    # current_step="review": unreviewed rewrite -> reviewer;
+    # pass -> executor; fail below cap -> generator again;
+    # fail at cap -> human checkpoint.
+    base = dict(
+        current_step="review",
+        extra_context={
+            "review_target": "output/automation/test_pw001.py"
+        },
+    )
+    assert decide_next(state=_flow_b_state(**base)).goto == "reviewer"
+
+    passed = _flow_b_state(
+        review={"verdict": "pass", "feedback": "",
+                "target": "output/automation/test_pw001.py",
+                "checks": ["real effect"]},
+        **base,
+    )
+    command = decide_next(state=passed)
+    assert command.goto == "executor"
+    assert command.update["current_step"] == "execute"
+    assert command.update["test_results"] is None
+
+    failed = _flow_b_state(
+        review={"verdict": "fail", "feedback": "asserts nothing",
+                "target": "output/automation/test_pw001.py",
+                "checks": []},
+        review_attempts={"output/automation/test_pw001.py": 1},
+        **base,
+    )
+    assert decide_next(state=failed).goto == "generator"
+
+    capped = _flow_b_state(
+        review={"verdict": "fail", "feedback": "asserts nothing",
+                "target": "output/automation/test_pw001.py",
+                "checks": []},
+        review_attempts={"output/automation/test_pw001.py": 3},
+        **base,
+    )
+    assert decide_next(state=capped).goto == "human_checkpoint"

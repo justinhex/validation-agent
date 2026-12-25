@@ -123,7 +123,34 @@ Rules:
 - "inputs" lists only files that exist in the pack."""
 
 
-def build_planner_prompt(main_instruction: str, requirements: list) -> Prompt:
+def _rag_section(rag: list | None) -> str | None:
+    """Retrieved reference material with source attribution (§5.3).
+
+    ``rag`` is extra_context["rag"]: [{"content", "source"}, ...].
+    Malformed entries are skipped, never guessed at; no usable
+    entries means no section, and the prompt is exactly as before
+    RAG existed."""
+    if not rag:
+        return None
+    blocks = []
+    for entry in rag:
+        if not isinstance(entry, dict):
+            continue
+        content, source = entry.get("content"), entry.get("source")
+        if isinstance(content, str) and content.strip() and isinstance(source, str):
+            blocks.append(f"### source: {source}\n{content}")
+    if not blocks:
+        return None
+    return (
+        "## reference material (retrieved from the pack)\n"
+        "Cite the source path when you rely on this material.\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def build_planner_prompt(
+    main_instruction: str, requirements: list, rag: list | None = None
+) -> Prompt:
     """Planner prompt (§2.3): pack overview + every requirement.
 
     Planning needs the whole picture, so all requirements go in;
@@ -137,6 +164,9 @@ def build_planner_prompt(main_instruction: str, requirements: list) -> Prompt:
         f"## main_instruction\n{main_instruction}\n\n"
         f"## requirements\n" + "\n".join(lines)
     )
+    section = _rag_section(rag)
+    if section:
+        human += f"\n\n{section}"
     return Prompt(system=PLANNER_SYSTEM, human=human)
 
 
@@ -146,6 +176,7 @@ def build_generator_prompt(
     input_contents: dict,
     requirement: dict | None,
     feedback: str | None,
+    rag: list | None = None,
 ) -> Prompt:
     """Generator prompt (§2.3, risk 6): skill as system, then exactly
     one requirement plus the task's input files as human. Numbers in
@@ -159,6 +190,9 @@ def build_generator_prompt(
         )
     for path, content in input_contents.items():
         sections.append(f"## {path}\n{content}")
+    section = _rag_section(rag)
+    if section:
+        sections.append(section)
     if feedback:
         sections.append(
             "## reviewer feedback on the previous version\n"
@@ -221,3 +255,53 @@ def build_reviewer_prompt(
         f'"target" in your reply must be exactly "{target}".'
     )
     return Prompt(system=REVIEWER_SYSTEM, human="\n\n".join(sections))
+
+
+# The triage verdict rules live here, in the prompt template, like
+# the reviewer checklist (§2.4). Exactly one verdict per failure
+# run; when in doubt between test_bug and dut_bug, the evidence in
+# the log decides — a test that asserted the requirement's exact
+# numbers and saw the DUT do something else is a DUT bug.
+TRIAGE_SYSTEM = """You are the triage agent of a validation agent.
+A generated pytest suite just failed. You judge why, from the
+test results, the pytest log, and the requirements. You never
+rewrite tests or code; you only give the verdict.
+
+Exactly one verdict:
+- "test_bug": the test itself is wrong — it asserts something the
+  requirement does not say, uses the bench API wrongly, or fails
+  before it ever exercises the DUT. The generator will rewrite
+  the target file from your feedback.
+- "dut_bug": the test asserted the requirement correctly and the
+  DUT behaved differently. A person will be shown your verdict;
+  the agent does not fix the DUT.
+- "environment": the bench, connection, files, or setup failed —
+  missing files, import/collection errors in the bench, timeouts,
+  no tests collected. Neither the test logic nor the DUT is at
+  fault. A person will be shown your verdict.
+
+Reply with ONLY a JSON object, no prose, in exactly this shape:
+{"verdict": "test_bug" or "dut_bug" or "environment",
+ "target": "the test file the verdict is about, e.g. output/automation/test_pw001.py",
+ "feedback": "the evidence and, for test_bug, exactly what the generator must fix; never empty"}"""
+
+
+def build_triage_prompt(
+    test_results: dict,
+    log_tail: str,
+    requirements: list,
+) -> Prompt:
+    """Triage prompt (§6.5): structured results + the tail of the
+    pytest log (where failures print) + requirements, so the
+    verdict is judged against what the tests were supposed to
+    assert, not against the log alone."""
+    lines = [
+        f"- {req.get('req_id', '?')}: {req.get('description', '')}"
+        for req in requirements
+    ]
+    human = (
+        f"## test results\n{test_results}\n\n"
+        f"## requirements\n" + "\n".join(lines) + "\n\n"
+        f"## pytest log (tail)\n{log_tail}"
+    )
+    return Prompt(system=TRIAGE_SYSTEM, human=human)
